@@ -659,10 +659,13 @@ const sb = {
   // بدون ترقيم الصفحات كانت الأجهزة الجديدة تجلب أحدث 1000 سجل فقط
   // فتظهر البيانات ناقصة (مواعيد/جلسات قديمة مفقودة من التقويم).
   // نجلب الآن كل الصفحات عبر range() حتى تنتهي البيانات.
-  async select(table) {
+  // since (اختياري): مزامنة ذكية — فقط السجلات التي تغيّرت بعد هذا الوقت (تشمل شواهد الحذف)
+  async select(table, since) {
     const PAGE = 1000, out = [];
     for (let from = 0; from < 200000; from += PAGE) {
-      const { data, error } = await _supaClient.from(table).select('*')
+      let q = _supaClient.from(table).select('*');
+      if (since) q = q.gt('updated_at', since);
+      const { data, error } = await q
         .order('updated_at', { ascending: false })
         .order('id', { ascending: true })
         .range(from, from + PAGE - 1);
@@ -773,6 +776,12 @@ const sb = {
   },
 
   // جلب إعداد من جدول KV
+  // آخر وقت تعديل لمفاتيح KV (طلب صغير جداً) — لتجنّب تنزيل الإعدادات الكبيرة إن لم تتغير
+  async kvStamps(keys) {
+    const { data, error } = await _supaClient.from('mc_kv').select('key,updated_at').in('key', keys);
+    if (error) throw new Error(error.message);
+    return Object.fromEntries((data||[]).map(r => [r.key, r.updated_at]));
+  },
   async selectKV(key) {
     const { data, error } = await _supaClient.from('mc_kv').select('value').eq('key', key).maybeSingle();
     if (error || !data) return null;
@@ -794,6 +803,11 @@ const sb = {
     const { data, error } = await _supaClient.storage.from(this.BUCKET).createSignedUrl(path, secs);
     if (error) throw new Error(error.message);
     return data?.signedUrl || '';
+  },
+  async downloadFile(path) {
+    const { data, error } = await _supaClient.storage.from(this.BUCKET).download(path);
+    if (error) throw new Error(error.message);
+    return data;
   },
   async fileUrls(paths, secs = 3600) {
     if (!paths.length) return {};
@@ -1525,15 +1539,33 @@ function ClinicProvider({ children }) {
         mc_attendance: setAttendance, mc_tasks: setTasks, mc_services: setServices,
       };
       const pullErrs = [];
+      // ── مزامنة ذكية: علامة مائية لكل جدول (أحدث updated_at من الخادم) ──
+      // نسحب فقط ما تغيّر بعدها (مع تداخل دقيقتين للأمان). سحب كامل: أول مرة، أو «استرجاع كامل»، أو كل 6 ساعات.
+      const MARKS_KEY = 'mc6_pull_marks';
+      let marks = {}; try { marks = JSON.parse(localStorage.getItem(MARKS_KEY) || '{}') || {}; } catch(e) { marks = {}; }
+      const fullDue = doForce || !marks.__full || (Date.now() - new Date(marks.__full).getTime() > 6*3600*1000);
+      const overlap = (iso) => new Date(new Date(iso).getTime() - 2*60*1000).toISOString();
+      const newMarks = { ...marks };
+      let anyFull = false;
       await Promise.all(
         Object.entries(setters).map(async ([table, setter]) => {
           try {
-            const rows = await sb.select(table);
+            const since = (!fullDue && marks[table]) ? overlap(marks[table]) : null;
+            if (!since) anyFull = true;
+            const rows = await sb.select(table, since);
+            const maxTs = (rows||[]).reduce((m, r) => (r.updated_at && r.updated_at > m) ? r.updated_at : m, marks[table] || '');
+            if (maxTs) newMarks[table] = maxTs;
             if (rows && rows.length > 0) {
               // دمج: آخر تعديل يربح (LWW) + احترام شواهد الحذف (Tombstones)
               setter(local => {
-                // قائمة الخدمات والأسعار: نسخة السحابة هي المرجع الوحيد لكل الأجهزة والملفات
-                if (table === 'mc_services') return rows.filter(r => !r.deleted)
+                // جهاز بلا بيانات محلية لكنه حصل على «تغييرات فقط» → اطلب سحباً كاملاً في المرة القادمة
+                if (since && (!local || local.length === 0)) {
+                  delete newMarks[table];
+                  // التحديث قد يُنفَّذ بعد حفظ العلامات → نُلغي العلامة مباشرة ليُسحب الجدول كاملاً في المرة القادمة
+                  try { const mk = JSON.parse(localStorage.getItem(MARKS_KEY)||'{}'); delete mk[table]; delete mk.__full; localStorage.setItem(MARKS_KEY, JSON.stringify(mk)); } catch(e) {}
+                }
+                // قائمة الخدمات والأسعار: نسخة السحابة هي المرجع الوحيد لكل الأجهزة والملفات (عند السحب الكامل)
+                if (table === 'mc_services' && !since) return rows.filter(r => !r.deleted)
                   .sort((a,b)=>String(a.id).localeCompare(String(b.id)));
                 // استرجاع كامل من السحابة — تجاهل النسخة المحلية تماماً
                 if (doForce) return rows.filter(r => !r.deleted)
@@ -1556,7 +1588,7 @@ function ClinicProvider({ children }) {
                   .filter(r => !r.deleted)
                   .sort((a,b)=>(b.updated_at||'').localeCompare(a.updated_at||''));
               });
-            } else if (table === 'mc_services' && isAdminUser() && !STAFF_MODE) {
+            } else if (!since && table === 'mc_services' && isAdminUser() && !STAFF_MODE) {
               // السحابة فارغة: ارفع قائمة المدير مرة واحدة لتصبح المرجع المشترك
               const list = (servicesRef.current || []).filter(r => r && r.id && !r.deleted);
               if (list.length) await sb.upsert('mc_services', list);
@@ -1573,17 +1605,29 @@ function ClinicProvider({ children }) {
       try {
         const kvPending = getPending().some(o => o.op === 'kv');
         if (!kvPending) {
-          const cloudSettings = await sb.selectKV('settings');
-          if (cloudSettings) setSettings(s => ({ ...s, ...cloudSettings }));
-          const cloudCats = await sb.selectKV('categories');
-          if (cloudCats) setCategories(cloudCats);
+          // الإعدادات (~120KB) تُنزَّل فقط إن تغيّرت منذ آخر مرة
+          const stamps = await sb.kvStamps(['settings','categories']);
+          const kvm = marks.__kv || {};
+          if (doForce || !kvm.settings || stamps.settings !== kvm.settings) {
+            const cloudSettings = await sb.selectKV('settings');
+            if (cloudSettings) setSettings(s => ({ ...s, ...cloudSettings }));
+          }
+          if (doForce || !kvm.categories || stamps.categories !== kvm.categories) {
+            const cloudCats = await sb.selectKV('categories');
+            if (cloudCats) setCategories(cloudCats);
+          }
+          newMarks.__kv = stamps;
         }
       } catch(e) {}
+      if (!pullErrs.length) {
+        if (fullDue && anyFull) newMarks.__full = new Date().toISOString();
+        try { localStorage.setItem(MARKS_KEY, JSON.stringify(newMarks)); } catch(e) {}
+      }
 
       const now = new Date().toISOString();
       setLastSync(now);
       setSyncStatus('online');
-      showToast(doForce ? '✅ تم استرجاع كل البيانات من السحابة' : '✅ تمت المزامنة مع Supabase');
+      if (doForce || fullDue) showToast(doForce ? '✅ تم استرجاع كل البيانات من السحابة' : '✅ تمت المزامنة مع Supabase');
     } catch(e) {
       setSyncStatus('error');
       showToast('خطأ في المزامنة: ' + e.message, 'error');
@@ -2983,6 +3027,21 @@ function PatientModal({patient,onClose}){
 // السحابة: Supabase Storage + فهرس في mc_kv (يتزامن بين الأجهزة)
 // المحلي: IndexedDB (يعمل دون إنترنت + إعادة رفع تلقائية)
 // ══════════════════════════════════════════════════
+// ── 🖼️ ضغط الصور ومصغّراتها على الجهاز (مجاني — بلا تحويلات على الخادم) ──
+// صورة أشعة 1.7MB تصبح ~300KB بدقة 2400px (واضحة للقراءة الطبية) + مصغّرة ~20KB للعرض في القائمة.
+async function mcResizeImage(blob, maxDim, quality){
+  if(!blob || !/^image\/(jpe?g|png|webp|heic|heif)/i.test(blob.type||'')) return null;
+  let bmp;
+  try{ bmp = await createImageBitmap(blob); }catch(e){ return null; }
+  const scale = Math.min(1, maxDim / Math.max(bmp.width, bmp.height));
+  const w = Math.max(1, Math.round(bmp.width*scale)), h = Math.max(1, Math.round(bmp.height*scale));
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0,0,w,h); g.drawImage(bmp, 0, 0, w, h);
+  try{ bmp.close && bmp.close(); }catch(e){}
+  return await new Promise(r=>c.toBlob(b=>r(b), 'image/jpeg', quality));
+}
+const MC_THUMB = (path)=> path + '.thumb.jpg';
+
 function FileAttachments({patient}){
   const pid = patient.id;
   const kvKey = 'files_'+pid;
@@ -3008,12 +3067,23 @@ function FileAttachments({patient}){
     setBusy(true); setMsg('جارٍ الرفع…');
     let nl = [...list];
     for(const f of files){
-      const safe = (f.name||'file').replace(/[^\w.\-]+/g,'_');
+      let body = f, type = f.type, name = f.name || 'file';
+      const isImg = /^image\//i.test(f.type||'');
+      // الصور الكبيرة (>800KB) تُضغط إلى 2400px JPEG — توفير كبير في التخزين والتنزيل
+      if(isImg && f.size > 800*1024){
+        try{ const z = await mcResizeImage(f, 2400, 0.85); if(z && z.size < f.size){ body = z; type = 'image/jpeg'; name = name.replace(/\.[^.]+$/,'') + '.jpg'; } }catch(err){}
+      }
+      const safe = name.replace(/[^\w.\-]+/g,'_');
       const path = `${pid}/${Date.now()}_${safe}`;
-      const meta = {path, name:f.name, type:f.type, size:f.size, uploadedAt:new Date().toISOString(), url:'', pending:false};
-      try{ await idbSet(path, f, IDB_FILES); }catch(err){}
-      try{ meta.url = await sb.uploadFile(path, f); }
-      catch(err){ meta.pending = true; }
+      const meta = {path, name, type, size:body.size, origSize:f.size, uploadedAt:new Date().toISOString(), url:'', pending:false};
+      let thumb = null;
+      if(isImg){ try{ thumb = await mcResizeImage(body, 360, 0.72); }catch(err){} }
+      try{ await idbSet(path, body, IDB_FILES); if(thumb) await idbSet(MC_THUMB(path), thumb, IDB_FILES); }catch(err){}
+      try{
+        meta.url = await sb.uploadFile(path, body);
+        if(thumb){ try{ await sb.uploadFile(MC_THUMB(path), thumb); meta.thumb = MC_THUMB(path); }catch(err){} }
+      }
+      catch(err){ meta.pending = true; if(thumb) meta.thumb = MC_THUMB(path); }
       nl = [meta, ...nl];
     }
     await saveList(nl); setBusy(false);
@@ -3022,21 +3092,44 @@ function FileAttachments({patient}){
     setTimeout(()=>setMsg(''),3000);
   };
 
-  // روابط مؤقتة للمعاينة (الحاوية خاصة — لا يفتح الملف إلا مستخدم مفعّل)
-  const [signed,setSigned] = useState({});
-  const uploadedPaths = list.filter(x=>!x.pending && x.path).map(x=>x.path).join('|');
+  // المعاينات: مصغّرة من ذاكرة الجهاز، أو تنزيل المصغّرة الصغيرة مرة واحدة فقط.
+  // الصورة الكاملة لا تُنزَّل إلا عند فتحها، ثم تُحفظ على الجهاز فلا تُنزَّل ثانيةً.
+  const [signed,setSigned] = useState({});   // path → objectURL للمصغّرة
+  const imgKey = list.filter(x=>x.type&&x.type.startsWith('image')&&x.path).map(x=>x.path+(x.thumb?'#t':'')).join('|');
   useEffect(()=>{
-    let off = false;
-    const ps = uploadedPaths ? uploadedPaths.split('|') : [];
-    if(!ps.length || !navigator.onLine) return;
-    sb.fileUrls(ps).then(m=>{ if(!off) setSigned(m); }).catch(()=>{});
-    return ()=>{ off = true; };
-  },[uploadedPaths]);
+    let off = false; const made = [];
+    (async()=>{
+      const out = {};
+      for(const m of list.filter(x=>x.type&&x.type.startsWith('image')&&x.path)){
+        try{
+          let t = m.thumb ? await idbGet(m.thumb, IDB_FILES) : null;
+          if(!t){ const full = await idbGet(m.path, IDB_FILES); if(full) t = await mcResizeImage(full, 360, 0.72); }
+          if(!t && m.thumb && !m.pending && navigator.onLine){ t = await sb.downloadFile(m.thumb); if(t) await idbSet(m.thumb, t, IDB_FILES); }
+          if(t){ const u = URL.createObjectURL(t); made.push(u); out[m.path] = u; }
+        }catch(e){}
+        if(off) return;
+      }
+      if(!off) setSigned(out);
+    })();
+    return ()=>{ off = true; made.forEach(u=>{ try{ URL.revokeObjectURL(u); }catch(e){} }); };
+  },[imgKey]);
   const openFile = async (m)=>{
     const w = window.open('','_blank');   // تُفتح فوراً حتى لا يحظرها المتصفح
-    try{ const blob = await idbGet(m.path, IDB_FILES); if(blob){ const u=URL.createObjectURL(blob); if(w) w.location.href=u; else window.open(u,'_blank'); return; } }catch(e){}
+    const show = (blob)=>{ const u=URL.createObjectURL(blob); if(w) w.location.href=u; else window.open(u,'_blank'); };
+    try{ const blob = await idbGet(m.path, IDB_FILES); if(blob){ show(blob); return; } }catch(e){}
     if(!m.pending && m.path){
-      try{ const u = await sb.fileUrl(m.path, 600); if(u){ if(w) w.location.href=u; else window.open(u,'_blank'); return; } }catch(e){}
+      try{
+        const blob = await sb.downloadFile(m.path);
+        if(blob){
+          try{ await idbSet(m.path, blob, IDB_FILES); }catch(e){}
+          show(blob);
+          // صورة قديمة بلا مصغّرة: نولّدها الآن ونرفعها (~20KB) لتظهر المعاينة لاحقاً بلا تنزيل الأصل
+          if(!m.thumb && m.type && m.type.startsWith('image')){
+            try{ const t = await mcResizeImage(blob, 360, 0.72); if(t){ await idbSet(MC_THUMB(m.path), t, IDB_FILES); await sb.uploadFile(MC_THUMB(m.path), t); await saveList(list.map(x=>x.path===m.path?{...x, thumb:MC_THUMB(m.path)}:x)); } }catch(e){}
+          }
+          return;
+        }
+      }catch(e){}
     }
     if(w) w.close();
     alert('الملف غير متاح حالياً (تحقق من الاتصال أو من صلاحية حسابك).');
@@ -3045,6 +3138,7 @@ function FileAttachments({patient}){
     setBusy(true);
     try{ const blob = await idbGet(m.path, IDB_FILES); if(!blob) throw new Error('النسخة المحلية غير موجودة');
       const url = await sb.uploadFile(m.path, blob);
+      if(m.thumb){ try{ const t = await idbGet(m.thumb, IDB_FILES); if(t) await sb.uploadFile(m.thumb, t); }catch(e){} }
       await saveList(list.map(x=>x.path===m.path?{...x,url,pending:false}:x));
     }catch(e){ alert('تعذّر الرفع: '+e.message); }
     setBusy(false);
@@ -3052,6 +3146,7 @@ function FileAttachments({patient}){
   const del = async (m)=>{
     if(!confirm('حذف الملف؟\n'+m.name)) return;
     try{ await sb.removeFile(m.path); }catch(e){}
+    if(m.thumb){ try{ await sb.removeFile(m.thumb); }catch(e){} try{ await idbDel(m.thumb, IDB_FILES); }catch(e){} }
     try{ await idbDel(m.path, IDB_FILES); }catch(e){}
     await saveList(list.filter(x=>x.path!==m.path));
   };
@@ -11265,6 +11360,97 @@ ${p?`المرسل مريض مسجّل: ${p.name}${nextApt?` — موعده ال�
     );
   }
 
+// ── 📱 إرسال متتالي من هذا الجهاز (هاتف/حاسوب) — بديل جهاز الإرسال الآلي ──
+// كل رسالة «تُحجز» أولاً (approved → sending) حتى لا يرسلها جهاز الإرسال الآلي في نفس الوقت.
+function WaSeqSend({onClose, onChanged}){
+  const {appointments, finance, updateAppointment, updateFinance, showToast} = useClinic();
+  const [queue,setQueue] = useState(null);     // الرسائل المعتمدة عند فتح النافذة
+  const [i,setI] = useState(0);
+  const [cur,setCur] = useState(null);         // الرسالة المحجوزة حالياً
+  const [opened,setOpened] = useState(false);
+  const [done,setDone] = useState(0);
+  const [msg,setMsg] = useState('');
+  const devId = 'manual-' + ((navigator.userAgent||'').match(/iPhone|iPad|Android|Mac|Windows/)||['device'])[0];
+
+  useEffect(()=>{ (async()=>{
+    const { data, error } = await _supaClient.from('mc_wa_outbox').select('*').eq('status','approved').eq('deleted',false)
+      .order('approved_at',{ascending:true,nullsFirst:false}).order('created_at',{ascending:true}).limit(200);
+    if(error){ setMsg('تعذّر التحميل: '+error.message); setQueue([]); return; }
+    setQueue(data||[]);
+  })(); },[]);
+
+  // حجز الرسالة رقم n (إن سبقنا إليها جهاز الإرسال الآلي نتخطاها)
+  const claim = async (n)=>{
+    setOpened(false); setCur(null);
+    for(let k=n; k<(queue||[]).length; k++){
+      const o = queue[k];
+      const { data } = await _supaClient.from('mc_wa_outbox').update({status:'sending', sent_by:devId})
+        .eq('id', o.id).eq('status','approved').select();
+      if(data && data.length){ setI(k); setCur(data[0]); return; }
+    }
+    setI((queue||[]).length);
+  };
+  useEffect(()=>{ if(queue && queue.length) claim(0); },[queue]);
+
+  const release = async ()=>{ if(cur) await _supaClient.from('mc_wa_outbox').update({status:'approved'}).eq('id',cur.id).eq('status','sending'); };
+  const openWa = ()=>{
+    const url = waLink(cur.phone, cur.body);
+    if(!url){ setMsg('رقم غير صالح — تم تخطيه.'); return; }
+    window.open(url,'_blank'); setOpened(true);
+  };
+  const markSent = async ()=>{
+    const o = cur;
+    await _supaClient.from('mc_wa_outbox').update({status:'sent', channel:'manual', sent_at:new Date().toISOString(), sent_by:devId, error:null}).eq('id',o.id);
+    if(o.kind==='reminder' && o.appointment_id){ const a=appointments.find(x=>x.id===o.appointment_id); if(a) updateAppointment(a.id,{...a, reminded:true, remindedAt:new Date().toISOString()}); }
+    if(o.kind==='renewal' && o.invoice_id){ const f=finance.find(x=>x.id===o.invoice_id); if(f) updateFinance(f.id,{...f, renewalNotifiedAt:new Date().toISOString()}); }
+    if(o.chat_jid){ await _supaClient.from('mc_wa_inbox').update({status:'handled', unanswered:0}).eq('chat_jid',o.chat_jid); }
+    setDone(d=>d+1); onChanged && onChanged(); claim(i+1);
+  };
+  const skip = async ()=>{ await release(); claim(i+1); };
+  const close = async ()=>{ await release(); onChanged && onChanged(); onClose(); };
+
+  const total = (queue||[]).length;
+  const k = cur ? (WA_KIND[cur.kind]||WA_KIND.custom) : null;
+  return(
+    <div className="modal-overlay" onClick={close}>
+      <div className="modal" style={{maxWidth:560}} onClick={e=>e.stopPropagation()}>
+        <div className="modal-header"><h2>📱 إرسال متتالي من هذا الجهاز</h2><button className="modal-close" onClick={close}>✕</button></div>
+        <div className="modal-body">
+          {queue===null && <div className="empty-state" style={{padding:24}}>⏳ جارٍ التحميل…</div>}
+          {queue && total===0 && <div className="empty-state" style={{padding:24}}><div className="icon">📭</div><h3>لا رسائل معتمدة</h3><p>اعتمد الرسائل من «الصادر» أولاً.</p></div>}
+          {queue && total>0 && !cur && (
+            <div className="empty-state" style={{padding:24}}><div className="icon">🎉</div><h3>انتهت الرسائل</h3><p>أُرسلت {done} رسالة من هذا الجهاز.</p></div>
+          )}
+          {cur && (
+            <div>
+              <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:10}}>
+                <span className="badge" style={{background:k[2]+'1a',color:k[2],fontWeight:800}}>{k[0]} {k[1]}</span>
+                <span style={{fontSize:12.5,color:'var(--text-light)',fontWeight:700}}>الرسالة {i+1} من {total} · أُرسل {done}</span>
+              </div>
+              <div style={{height:6,background:'var(--surface)',borderRadius:6,overflow:'hidden',marginBottom:12}}><div style={{width:`${Math.round((i)/total*100)}%`,height:'100%',background:'#059669'}}/></div>
+              <div style={{fontWeight:800,fontSize:15}}>{cur.patient_name||'—'}</div>
+              <div dir="ltr" style={{fontSize:12,color:'var(--text-light)',marginBottom:8,textAlign:'right'}}>{cur.phone}</div>
+              <div style={{background:'#f0fdf4',border:'1px solid #bbf7d0',borderRadius:10,padding:'10px 12px',fontSize:13.5,whiteSpace:'pre-wrap',maxHeight:220,overflow:'auto'}}>{cur.body}</div>
+              {!opened
+                ? <button className="btn btn-primary" style={{width:'100%',marginTop:14,padding:'12px',fontSize:16,background:'#059669'}} onClick={openWa}>📤 افتح واتساب وأرسل</button>
+                : <div style={{display:'flex',gap:8,marginTop:14}}>
+                    <button className="btn btn-primary" style={{flex:2,padding:'12px',fontSize:15}} onClick={markSent}>✅ أُرسلت — التالي</button>
+                    <button className="btn btn-ghost" style={{flex:1}} onClick={openWa}>↻ افتح مجدداً</button>
+                  </div>}
+              <div style={{display:'flex',justifyContent:'space-between',marginTop:10}}>
+                <button className="btn btn-sm btn-ghost" onClick={skip}>⏭️ تخطي هذه الرسالة</button>
+                <span style={{fontSize:11.5,color:'var(--text-light)'}}>بعد الإرسال في واتساب عُد إلى هنا</span>
+              </div>
+            </div>
+          )}
+          {msg && <div className="alert alert-warning" style={{marginTop:10,fontSize:12.5}}>{msg}</div>}
+        </div>
+        <div className="modal-footer"><button className="btn btn-ghost" onClick={close}>إغلاق</button></div>
+      </div>
+    </div>
+  );
+}
+
 function WaAssistantPage({navigate}){
   const {settings, services, patients, appointments, finance, updateAppointment, updateFinance, showToast} = useClinic();
   const toast = (m,t)=>{ try{ showToast(m,t); }catch(e){} };
@@ -11280,6 +11466,7 @@ function WaAssistantPage({navigate}){
   const [reply,setReply] = useState(null);       // inbox row
   const [bookFor,setBookFor] = useState(null);   // patient
   const [busy,setBusy] = useState(false);
+  const [seqOpen,setSeqOpen] = useState(false);
 
   const load = useCallback(async ()=>{
     try{
@@ -11337,8 +11524,16 @@ function WaAssistantPage({navigate}){
   const sendManual = async (o)=>{
     const url = waLink(o.phone, o.body);
     if(!url){ alert('رقم غير صالح'); return; }
+    // رسالة معتمدة قد يلتقطها جهاز الإرسال الآلي — نحجزها أولاً حتى لا تُرسل مرتين
+    if(o.status==='approved'){
+      const { data } = await _supaClient.from('mc_wa_outbox').update({status:'sending', sent_by:'manual'}).eq('id',o.id).eq('status','approved').select();
+      if(!data || !data.length){ alert('هذه الرسالة يرسلها جهاز الإرسال الآلي الآن.'); load(); return; }
+    }
     window.open(url,'_blank');
-    if(!confirm('هل أرسلت الرسالة من واتساب؟ اضغط «موافق» لتسجيلها كمُرسلة.')) return;
+    if(!confirm('هل أرسلت الرسالة من واتساب؟ اضغط «موافق» لتسجيلها كمُرسلة.')){
+      if(o.status==='approved') await _supaClient.from('mc_wa_outbox').update({status:'approved'}).eq('id',o.id).eq('status','sending');
+      load(); return;
+    }
     await patch([o.id], {status:'sent', channel:'manual', sent_at:new Date().toISOString(), sent_by:'manual'});
     if(o.kind==='reminder' && o.appointment_id){ const a=appointments.find(x=>x.id===o.appointment_id); if(a) updateAppointment(a.id,{...a, reminded:true, remindedAt:new Date().toISOString()}); }
     if(o.kind==='renewal' && o.invoice_id){ const f=finance.find(x=>x.id===o.invoice_id); if(f) updateFinance(f.id,{...f, renewalNotifiedAt:new Date().toISOString()}); }
@@ -11370,7 +11565,7 @@ function WaAssistantPage({navigate}){
 
       {err && <div className="alert alert-warning">⚠️ {err}</div>}
       {!cfg.enabled && <div className="alert alert-warning" style={{fontWeight:700}}>⏸️ المساعد متوقف: لا تُحضَّر تذكيرات ولا يُرسل أي شيء آلياً. الإرسال اليدوي (📱) ما زال ممكناً.</div>}
-      {offlineLong && <div className="alert alert-warning">🔴 جهاز الإرسال غير متصل منذ {waAgo(lastSeen)}. الرسائل المعتمدة تنتظر في الصادر — يمكنك إرسالها يدوياً من أي هاتف بزر 📱.</div>}
+      {offlineLong && <div className="alert alert-warning">🔴 جهاز الإرسال غير متصل منذ {waAgo(lastSeen)}. الرسائل المعتمدة تنتظر في الصادر — أرسلها من هذا الجهاز بزر «📱 إرسال متتالي».</div>}
 
       <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(140px,1fr))',gap:10,marginBottom:14}}>
         {[['📝 مسودات',drafts.length,'#64748b'],['⏳ بانتظار الإرسال',pendingList.filter(o=>o.status==='approved'||o.status==='sending').length,'#2563eb'],
@@ -11394,6 +11589,7 @@ function WaAssistantPage({navigate}){
             <h3 style={{flex:1}}>📤 الصادر</h3>
             <button className="btn btn-sm btn-outline" disabled={busy} onClick={()=>queue('mc_wa_queue_reminders','تذكيرات الغد')}>📅 تحضير تذكيرات الغد الآن</button>
             <button className="btn btn-sm btn-outline" disabled={busy} onClick={()=>queue('mc_wa_queue_renewals','رسائل التجديد')}>🎟️ تحضير رسائل التجديد</button>
+            <button className="btn btn-sm" style={{background:'#059669',color:'#fff'}} disabled={!pendingList.some(o=>o.status==='approved')} title="إرسال الرسائل المعتمدة واحدة تلو الأخرى من هذا الجهاز عبر واتساب" onClick={()=>setSeqOpen(true)}>📱 إرسال متتالي من هذا الجهاز ({pendingList.filter(o=>o.status==='approved').length})</button>
             <button className="btn btn-sm btn-primary" disabled={!selIds.length} onClick={()=>approve(selIds)}>✅ اعتماد المحدد ({selIds.length})</button>
             <button className="btn btn-sm btn-accent" disabled={!drafts.length} onClick={()=>{ if(confirm(`اعتماد كل المسودات (${drafts.length})؟ ستُرسل تلقائياً عبر جهاز الإرسال ضمن ساعات الإرسال والحدود.`)) approve(drafts.map(o=>o.id)); }}>✅ اعتماد الكل ({drafts.length})</button>
             {selIds.length>0 && <button className="btn btn-sm btn-ghost" onClick={()=>reject(selIds)}>✖ رفض المحدد</button>}
@@ -11519,6 +11715,7 @@ function WaAssistantPage({navigate}){
         </div>
       )}
 
+      {seqOpen && <WaSeqSend onClose={()=>setSeqOpen(false)} onChanged={load}/>}
       {reply && <WaReplyModal row={reply} cfg={cfg} onClose={()=>setReply(null)} onDone={load} onBook={(p)=>setBookFor(p)}/>}
       {bookFor && <AppointmentModal patientId={bookFor.id} patient={bookFor} onClose={()=>setBookFor(null)}/>}
     </div>
